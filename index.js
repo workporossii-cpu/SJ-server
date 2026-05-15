@@ -7,9 +7,14 @@ app.use(cors());
 app.use(express.json());
 
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false }
+  connectionString: process.env.DB || process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
+  connectionTimeoutMillis: 10000
 });
+
+pool.connect()
+  .then(() => console.log('DB connected'))
+  .catch(err => console.error('DB error:', err.message));
 
 // Таблицы
 pool.query(`
@@ -18,7 +23,7 @@ pool.query(`
   CREATE TABLE IF NOT EXISTS bets (id SERIAL PRIMARY KEY, user_id BIGINT, room_id TEXT, amount INTEGER, chance REAL, win BOOLEAN, created_at TIMESTAMP DEFAULT NOW());
   CREATE TABLE IF NOT EXISTS promos (code TEXT PRIMARY KEY, multiplier REAL DEFAULT 1, max_uses INTEGER DEFAULT 100, used_count INTEGER DEFAULT 0);
   INSERT INTO promos (code, multiplier) VALUES ('WELCOME', 1) ON CONFLICT DO NOTHING;
-`).then(() => console.log('DB ready'));
+`).then(() => console.log('DB ready')).catch(err => console.error('Table error:', err.message));
 
 // Комнаты
 const rooms = {};
@@ -55,12 +60,12 @@ function resolveRound(roomId) {
   const winAmount = totalBank - fee;
   room.lastWinner = { name: winner.name, color: winner.color, amount: winAmount, isBot: winner.isBot };
   if (!winner.isBot && winner.userId) {
-    pool.query('UPDATE users SET balance = balance + $1 WHERE id = $2', [winAmount, winner.userId]);
-    pool.query('INSERT INTO bets (user_id, room_id, amount, win) VALUES ($1,$2,$3,true)', [winner.userId, roomId, room.userBets[winner.userId] || 0]);
+    pool.query('UPDATE users SET balance = balance + $1 WHERE id = $2', [winAmount, winner.userId]).catch(() => {});
+    pool.query('INSERT INTO bets (user_id, room_id, amount, win) VALUES ($1,$2,$3,true)', [winner.userId, roomId, room.userBets[winner.userId] || 0]).catch(() => {});
   }
   for (const [uid, bet] of Object.entries(room.userBets)) {
     if (uid !== String(winner.userId || '')) {
-      pool.query('INSERT INTO bets (user_id, room_id, amount, win) VALUES ($1,$2,$3,false)', [uid, roomId, bet]);
+      pool.query('INSERT INTO bets (user_id, room_id, amount, win) VALUES ($1,$2,$3,false)', [uid, roomId, bet]).catch(() => {});
     }
   }
   room.bank = 0; room.userBets = {}; room.players = room.players.filter(p => p.isBot);
@@ -76,48 +81,68 @@ setInterval(() => {
 
 // API
 app.post('/api/init', async (req, res) => {
-  const { userId, username } = req.body;
-  if (!userId) return res.json({ error: 'No userId' });
-  await pool.query('INSERT INTO users (id, username, nick) VALUES ($1,$2,$2) ON CONFLICT (id) DO UPDATE SET username=$2', [userId, username || 'Player']);
-  const { rows } = await pool.query('SELECT * FROM users WHERE id=$1', [userId]);
-  const roomStates = {};
-  for (const [id, room] of Object.entries(rooms)) {
-    roomStates[id] = { bank: room.bank + Object.values(room.userBets).reduce((a,b)=>a+b,0), timer: room.timer, maxTimer: room.maxTimer, players: room.players, lastWinner: room.lastWinner };
+  try {
+    const { userId, username } = req.body;
+    if (!userId) return res.json({ error: 'No userId' });
+    await pool.query('INSERT INTO users (id, username, nick) VALUES ($1,$2,$2) ON CONFLICT (id) DO UPDATE SET username=$2', [userId, username || 'Player']);
+    const { rows } = await pool.query('SELECT * FROM users WHERE id=$1', [userId]);
+    const roomStates = {};
+    for (const [id, room] of Object.entries(rooms)) {
+      roomStates[id] = { bank: room.bank + Object.values(room.userBets).reduce((a,b)=>a+b,0), timer: room.timer, maxTimer: room.maxTimer, players: room.players, lastWinner: room.lastWinner };
+    }
+    res.json({ user: rows[0], rooms: roomStates });
+  } catch(e) {
+    res.json({ error: e.message });
   }
-  res.json({ user: rows[0], rooms: roomStates });
 });
 
 app.post('/api/bet', async (req, res) => {
-  const { userId, roomId, amount } = req.body;
-  const room = rooms[roomId];
-  if (!room) return res.json({ error: 'Room not found' });
-  if (amount < room.min || amount > room.max) return res.json({ error: 'Invalid bet' });
-  const { rows } = await pool.query('SELECT balance FROM users WHERE id=$1', [userId]);
-  if (!rows[0] || rows[0].balance < amount) return res.json({ error: 'No balance' });
-  await pool.query('UPDATE users SET balance = balance - $1, total_bets = total_bets + 1, total_wagered = total_wagered + $1 WHERE id=$2', [amount, userId]);
-  room.userBets[userId] = (room.userBets[userId] || 0) + amount;
-  room.players = room.players.filter(p => p.userId !== userId);
-  room.players.push({ userId, name: 'You', color: '#b8a9ff', bet: amount, tickets: amount * 10, isBot: false });
-  res.json({ success: true });
+  try {
+    const { userId, roomId, amount } = req.body;
+    const room = rooms[roomId];
+    if (!room) return res.json({ error: 'Room not found' });
+    if (amount < room.min || amount > room.max) return res.json({ error: 'Invalid bet' });
+    const { rows } = await pool.query('SELECT balance FROM users WHERE id=$1', [userId]);
+    if (!rows[0] || rows[0].balance < amount) return res.json({ error: 'No balance' });
+    await pool.query('UPDATE users SET balance = balance - $1, total_bets = total_bets + 1, total_wagered = total_wagered + $1 WHERE id=$2', [amount, userId]);
+    room.userBets[userId] = (room.userBets[userId] || 0) + amount;
+    room.players = room.players.filter(p => p.userId !== userId);
+    room.players.push({ userId, name: 'You', color: '#b8a9ff', bet: amount, tickets: amount * 10, isBot: false });
+    res.json({ success: true });
+  } catch(e) {
+    res.json({ error: e.message });
+  }
 });
 
 app.post('/api/promo', async (req, res) => {
-  const { userId, code } = req.body;
-  const { rows: promo } = await pool.query('SELECT * FROM promos WHERE code=$1', [code.toUpperCase()]);
-  if (!promo[0]) return res.json({ error: 'Неверный промокод' });
-  if (promo[0].used_count >= promo[0].max_uses) return res.json({ error: 'Использован' });
-  const { rows: user } = await pool.query('SELECT data FROM users WHERE id=$1', [userId]);
-  const data = user[0]?.data || {};
-  if (data.usedPromos?.includes(code)) return res.json({ error: 'Уже активирован' });
-  const bonus = Math.floor(promo[0].multiplier * 10);
-  await pool.query('UPDATE users SET balance = balance + $1, data = jsonb_set(COALESCE(data,\'{}\'),\'{usedPromos}\',COALESCE(data->\'usedPromos\',\'[]\')::jsonb || $2) WHERE id=$3', [bonus, JSON.stringify([code]), userId]);
-  await pool.query('UPDATE promos SET used_count = used_count + 1 WHERE code=$1', [code.toUpperCase()]);
-  res.json({ success: true, bonus });
+  try {
+    const { userId, code } = req.body;
+    const { rows: promo } = await pool.query('SELECT * FROM promos WHERE code=$1', [code.toUpperCase()]);
+    if (!promo[0]) return res.json({ error: 'Неверный промокод' });
+    if (promo[0].used_count >= promo[0].max_uses) return res.json({ error: 'Использован' });
+    const { rows: user } = await pool.query('SELECT data FROM users WHERE id=$1', [userId]);
+    const data = user[0]?.data || {};
+    if (data.usedPromos?.includes(code)) return res.json({ error: 'Уже активирован' });
+    const bonus = Math.floor(promo[0].multiplier * 10);
+    await pool.query('UPDATE users SET balance = balance + $1, data = jsonb_set(COALESCE(data,\'{}\'),\'{usedPromos}\',COALESCE(data->\'usedPromos\',\'[]\')::jsonb || $2) WHERE id=$3', [bonus, JSON.stringify([code]), userId]);
+    await pool.query('UPDATE promos SET used_count = used_count + 1 WHERE code=$1', [code.toUpperCase()]);
+    res.json({ success: true, bonus });
+  } catch(e) {
+    res.json({ error: e.message });
+  }
 });
 
 app.get('/api/leaderboard', async (req, res) => {
-  const { rows } = await pool.query('SELECT username, balance FROM users ORDER BY balance DESC LIMIT 10');
-  res.json(rows);
+  try {
+    const { rows } = await pool.query('SELECT username, balance FROM users ORDER BY balance DESC LIMIT 10');
+    res.json(rows);
+  } catch(e) {
+    res.json([]);
+  }
+});
+
+app.get('/', (req, res) => {
+  res.send('SEMAKA Jackpot Server OK');
 });
 
 const PORT = process.env.PORT || 3000;
